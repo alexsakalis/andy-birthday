@@ -131,13 +131,14 @@ end $$;
 
 -- Only called by checked command; no EXECUTE grant to client roles.
 create function andy_v2_private.emit_event(
-  p_book text,p_request uuid,p_event uuid,p_type text,p_target_role text
+  p_book text,p_request uuid,p_event uuid,p_type text,p_target_role text,p_target_user uuid default null
 ) returns void language plpgsql security invoker set search_path='' as $$
 begin
   insert into andy_v2_private.notifications(book_id,recipient_id,request_id,event_id,event_type)
     select p_book,m.user_id,p_request,p_event,p_type
     from andy_v2_private.memberships m
     where m.book_id=p_book and m.active and m.role=p_target_role
+      and (p_target_user is null or m.user_id=p_target_user)
     on conflict(recipient_id,event_id) do nothing;
   insert into andy_v2_private.delivery_outbox(notification_id,channel)
     select n.id,c.channel
@@ -148,7 +149,7 @@ begin
     where n.event_id=p_event and c.enabled
     on conflict do nothing;
 end $$;
-revoke all on function andy_v2_private.emit_event(text,uuid,uuid,text,text) from public,anon,authenticated;
+revoke all on function andy_v2_private.emit_event(text,uuid,uuid,text,text,uuid) from public,anon,authenticated;
 
 -- Private implementation deliberately uses definer rights to restrict all writes to this
 -- operation. Identity comes only from the verified Supabase JWT, never from payload.
@@ -169,6 +170,10 @@ declare
   used_count integer;
   note_text text;
   result jsonb;
+  definition_data jsonb;
+  coupon_key text;
+  max_count integer;
+  flag_name text;
 begin
   if actor is null or p_key is null or p_book is null or p_action is null
      or p_payload is null or jsonb_typeof(p_payload)<>'object' or octet_length(p_payload::text)>32000 then
@@ -254,7 +259,8 @@ begin
       insert into andy_v2_private.status_history(request_id,actor_id,previous_status,new_status,planned_at)
         values(req.id,actor,previous,target,plan_at) returning id into event_id;
       perform andy_v2_private.emit_event(p_book,req.id,event_id,target,
-        case when member.role='recipient' then 'admin' else 'recipient' end);
+        case when member.role='recipient' then 'admin' else 'recipient' end,
+        case when member.role='admin' then req.recipient_id else null end);
       result := jsonb_build_object('request_id',req.id,'status',req.status,'planned_at',req.planned_at);
     end if;
   elsif p_action='preferences' then
@@ -269,6 +275,118 @@ begin
       music_enabled=coalesce((p_payload->>'music_enabled')::boolean,music_enabled),
       secret_discovered=secret_discovered or coalesce((p_payload->>'secret_discovered')::boolean,false)
       where book_id=p_book and user_id=actor;
+    result := jsonb_build_object('ok',true);
+  elsif p_action='notification_preferences' then
+    if (p_payload ? 'email_enabled' and jsonb_typeof(p_payload->'email_enabled')<>'boolean')
+      or (p_payload ? 'push_enabled' and jsonb_typeof(p_payload->'push_enabled')<>'boolean') then
+      raise exception 'invalid notification preferences' using errcode='22023';
+    end if;
+    insert into andy_v2_private.notification_preferences(book_id,user_id,email_enabled,push_enabled)
+      values(p_book,actor,coalesce((p_payload->>'email_enabled')::boolean,false),coalesce((p_payload->>'push_enabled')::boolean,false))
+      on conflict(book_id,user_id) do update set
+      email_enabled=coalesce((p_payload->>'email_enabled')::boolean,andy_v2_private.notification_preferences.email_enabled),
+      push_enabled=coalesce((p_payload->>'push_enabled')::boolean,andy_v2_private.notification_preferences.push_enabled);
+    result := jsonb_build_object('ok',true);
+  elsif p_action='save_coupon' then
+    if member.role<>'admin' then raise exception 'not authorized' using errcode='42501'; end if;
+    coupon_key := p_payload->>'coupon_id';
+    definition_data := p_payload->'definition';
+    if coupon_key is null or coupon_key !~ '^[a-z0-9][a-z0-9_-]{0,99}
+    update andy_v2_private.notifications set read_at=now()
+      where book_id=p_book and recipient_id=actor and read_at is null
+      and ((p_payload->>'all')='true' or id=(p_payload->>'notification_id')::uuid);
+    result := jsonb_build_object('ok',true);
+  else
+    raise exception 'unsupported command' using errcode='22023';
+  end if;
+  insert into andy_v2_private.commands(book_id,actor_id,request_key,action,payload,result)
+    values(p_book,actor,p_key,p_action,p_payload,result);
+  return result;
+end $$;
+revoke all on function andy_v2_private.command(text,uuid,text,jsonb) from public,anon,authenticated;
+grant execute on function andy_v2_private.command(text,uuid,text,jsonb) to authenticated;
+
+create function andy_v2_private.snapshot(p_book text) returns jsonb
+language plpgsql stable security definer set search_path='' as $$
+declare actor uuid := auth.uid(); member andy_v2_private.memberships%rowtype;
+begin
+  if actor is null then raise exception 'not authorized' using errcode='42501'; end if;
+  select * into member from andy_v2_private.memberships
+    where book_id=p_book and user_id=actor and active;
+  if not found then raise exception 'not authorized' using errcode='42501'; end if;
+  return jsonb_build_object(
+    'role',member.role,'display_name',member.display_name,'welcome_opened',member.welcome_opened,
+    'notification_preferences',coalesce((select jsonb_build_object('email_enabled',p.email_enabled,'push_enabled',p.push_enabled)
+      from andy_v2_private.notification_preferences p where p.book_id=p_book and p.user_id=actor),'{"email_enabled":false,"push_enabled":false}'::jsonb),
+    'secret_discovered',member.secret_discovered,'music_enabled',member.music_enabled,
+    'coupons',coalesce((select jsonb_agg(jsonb_build_object('id',c.id,'definition',c.definition,
+      'max_uses',c.max_uses,'archived',c.archived,'hidden',c.hidden,'secret',c.secret,
+      'expires_at',c.expires_at,'requires_wish',c.requires_wish,
+      'remaining_uses',greatest(0,c.max_uses-(select count(*) from andy_v2_private.requests r
+        where r.book_id=p_book and r.coupon_id=c.id and r.status is distinct from 'cancelled'))) order by c.sort_order,c.id)
+      from andy_v2_private.coupons c where c.book_id=p_book
+      and (member.role='admin' or (not c.hidden and not c.archived and (not c.secret or member.secret_discovered)))), '[]'::jsonb),
+    'requests',coalesce((select jsonb_agg(jsonb_build_object('id',r.id,'kind',r.kind,'coupon_id',r.coupon_id,
+      'coupon_snapshot',r.coupon_snapshot,'note',r.note,'status',r.status,'redeemed_at',r.redeemed_at,
+      'planned_at',r.planned_at,'recipient_id',r.recipient_id) order by r.redeemed_at desc nulls last,r.id)
+      from andy_v2_private.requests r where r.book_id=p_book and (member.role='admin' or r.recipient_id=actor)), '[]'::jsonb),
+    'notifications',coalesce((select jsonb_agg(to_jsonb(n) order by n.created_at desc)
+      from andy_v2_private.notifications n where n.book_id=p_book and n.recipient_id=actor), '[]'::jsonb)
+  );
+end $$;
+revoke all on function andy_v2_private.snapshot(text) from public,anon,authenticated;
+grant execute on function andy_v2_private.snapshot(text) to authenticated;
+
+-- Exposed RPCs are invoker wrappers; privileged implementations are in a non-exposed schema.
+create function public.andy_v2_command(p_book text,p_key uuid,p_action text,p_payload jsonb)
+returns jsonb language sql security invoker set search_path=''
+as $$ select andy_v2_private.command(p_book,p_key,p_action,p_payload) $$;
+create function public.andy_v2_snapshot(p_book text)
+returns jsonb language sql stable security invoker set search_path=''
+as $$ select andy_v2_private.snapshot(p_book) $$;
+revoke all on function public.andy_v2_command(text,uuid,text,jsonb) from public,anon,authenticated;
+revoke all on function public.andy_v2_snapshot(text) from public,anon,authenticated;
+grant execute on function public.andy_v2_command(text,uuid,text,jsonb) to authenticated;
+grant execute on function public.andy_v2_snapshot(text) to authenticated;
+commit;
+
+       or definition_data is null or jsonb_typeof(definition_data)<>'object'
+       or jsonb_typeof(p_payload->'max_uses') is distinct from 'number' then
+      raise exception 'invalid coupon definition' using errcode='22023';
+    end if;
+    max_count := (p_payload->>'max_uses')::integer;
+    if max_count<1 or max_count>10000 then raise exception 'invalid allowance' using errcode='22023'; end if;
+    foreach flag_name in array array['title','description','couponNumber','category','icon','variant','indicatorStyle'] loop
+      if jsonb_typeof(definition_data->flag_name) is distinct from 'string'
+         or nullif(btrim(definition_data->>flag_name),'') is null
+         or char_length(definition_data->>flag_name)>4000 then
+        raise exception 'invalid coupon text' using errcode='22023';
+      end if;
+    end loop;
+    foreach flag_name in array array['hidden','archived','secret','requires_wish'] loop
+      if p_payload ? flag_name and jsonb_typeof(p_payload->flag_name)<>'boolean' then
+        raise exception 'invalid coupon visibility' using errcode='22023';
+      end if;
+    end loop;
+    select count(*) into used_count from andy_v2_private.requests
+      where book_id=p_book and coupon_id=coupon_key and status is distinct from 'cancelled';
+    if max_count<used_count then raise exception 'allowance below recorded usage' using errcode='22023'; end if;
+    definition_data:=definition_data || jsonb_build_object('id',coupon_key,'maxRedemptions',max_count,
+      'requiresSecret',coalesce((p_payload->>'secret')::boolean,false),
+      'requiresWish',coalesce((p_payload->>'requires_wish')::boolean,false));
+    insert into andy_v2_private.coupons(book_id,id,definition,max_uses,sort_order,archived,hidden,secret,requires_wish,expires_at)
+      values(p_book,coupon_key,definition_data,max_count,coalesce((p_payload->>'sort_order')::integer,0),
+        coalesce((p_payload->>'archived')::boolean,false),coalesce((p_payload->>'hidden')::boolean,false),
+        coalesce((p_payload->>'secret')::boolean,false),coalesce((p_payload->>'requires_wish')::boolean,false),
+        (p_payload->>'expires_at')::timestamptz)
+      on conflict(book_id,id) do update set definition=excluded.definition,max_uses=excluded.max_uses,
+        sort_order=excluded.sort_order,archived=excluded.archived,hidden=excluded.hidden,secret=excluded.secret,
+        requires_wish=excluded.requires_wish,expires_at=excluded.expires_at;
+    result := jsonb_build_object('coupon_id',coupon_key,'remaining_uses',max_count-used_count);
+  elsif p_action='archive_coupon' then
+    if member.role<>'admin' then raise exception 'not authorized' using errcode='42501'; end if;
+    update andy_v2_private.coupons set archived=true where book_id=p_book and id=p_payload->>'coupon_id';
+    if not found then raise exception 'coupon unavailable' using errcode='22023'; end if;
     result := jsonb_build_object('ok',true);
   elsif p_action='read_notifications' then
     update andy_v2_private.notifications set read_at=now()

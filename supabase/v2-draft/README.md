@@ -14,3 +14,9 @@ Before production migration, take an encrypted backup, restore independently, ca
 Remaining work includes authenticated Next.js integration, replacement of legacy endpoints and client storage behavior, secure asset delivery, administration UI, coupon administration, historical import and reconciliation, notification delivery workers and preferences, PWA, complete test suite and preview validation. A transactionally saved notification outbox is not a working email or push delivery system yet.
 
 Release gate: restore rehearsal, verified isolated preview, data reconciliation, lint/type/build and security tests, and owner approval before any production migration or merge. No paid service required for the development draft.
+
+## Offline reconciliation helper
+
+The dependency-free helper in `scripts/v2/reconcile-legacy.mjs` preserves the entire raw source row, all array elements, original IDs, notes and timestamps. It flags unknown coupons, duplicate IDs, malformed records, invalid dates and historical counts exceeding current limits, without dropping records or assigning missing users or statuses. It does not import anything. Run `node --test scripts/v2/reconcile-legacy.test.mjs` to execute synthetic tests. The CLI requires raw JSON exports as inputs and a new private output path outside the repository; it prints counts only. Review the full output privately before creating the actual database migration.
+
+The SQL draft additionally supports membership-checked coupon create/edit/archive and per-user notification preferences. Full coupon edits are replacement operations; the client must supply all definition and visibility fields intentionally. No email or push delivery is active.
