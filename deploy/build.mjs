@@ -1,0 +1,10 @@
+import {mkdirSync,cpSync,copyFileSync,writeFileSync,rmSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
+import {join} from 'node:path';
+const root=fileURLToPath(new URL('../',import.meta.url));
+const out=join(root,'.vercel/output');rmSync(out,{recursive:true,force:true});
+const fn=join(out,'functions/api/andy.func');mkdirSync(fn,{recursive:true});
+cpSync(join(root,'app'),join(fn,'app'),{recursive:true});copyFileSync(join(root,'deploy/handler.mjs'),join(fn,'index.mjs'));
+writeFileSync(join(fn,'.vc-config.json'),JSON.stringify({runtime:'nodejs22.x',handler:'index.mjs',launcherType:'Nodejs',shouldAddHelpers:false,supportsResponseStreaming:true,maxDuration:60},null,2));
+writeFileSync(join(out,'config.json'),JSON.stringify({version:3,routes:[{src:'^/(.*)$',dest:'/api/andy?__andy_route=/$1'}]},null,2));
+console.log('Vercel Build Output API v3 package created.');

@@ -1,5 +1,1 @@
-<!-- BEGIN:nextjs-agent-rules -->
-# This is NOT the Next.js you know
-
-This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` before writing any code. Heed deprecation notices.
-<!-- END:nextjs-agent-rules -->
+Keep main authoritative. Preserve existing accounts, coupons, history, media and push subscriptions. Do not add secrets or private personal information to Git. Test changes with mocks or an isolated database, never synthetic production redemptions. Review database migrations before applying; do not automatically replay them. Verify main and the permanent production URL after deployment.
