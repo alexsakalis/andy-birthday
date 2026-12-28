@@ -82,45 +82,48 @@ test('Settings renders delivery controls and service worker receives push',()=>{
  const html=readFileSync(new URL('./app/index.html',import.meta.url),'utf8'),sw=readFileSync(new URL('./app/sw.js',import.meta.url),'utf8');
  assert.ok(html.includes('Send test notification'));assert.ok(sw.includes("addEventListener('push'"));assert.ok(sw.includes("addEventListener('notificationclick'"));
 });
-test('top-up is admin-only, bounded, and keeps the exact increment and retry key',()=>{
- const b={key,action:'top_up',couponId:'movie-night',amount:3};
- assert.deepEqual(translateCommand(b,admin),{p_book:bookId,p_key:key,p_action:'top_up',p_payload:{coupon_id:'movie-night',amount:3}});
- assert.deepEqual(translateCommand(b,{...admin,coupons:[{...coupon,max_uses:6,remaining_uses:5}]}),translateCommand(b,admin));
+test('reset is admin-only and preserves the retry key without adding hearts',()=>{
+ const b={key,action:'reset_coupon',couponId:'movie-night'};
+ assert.deepEqual(translateCommand(b,admin),{p_book:bookId,p_key:key,p_action:'reset_coupon',p_payload:{coupon_id:'movie-night'}});
+ assert.deepEqual(translateCommand(b,{...admin,coupons:[{...coupon,remaining_uses:3}]}),translateCommand(b,admin));
  assert.throws(()=>translateCommand(b,snap),e=>e.status===403);
- for(const amount of [0,-1,1.5,101,'3',null])assert.throws(()=>translateCommand({...b,amount},admin),e=>e.status===400);
+ assert.throws(()=>translateCommand({...b,amount:3},admin),e=>e.status===400);
  assert.throws(()=>translateCommand({...b,couponId:''},admin),e=>e.status===400);
+ assert.throws(()=>translateCommand({...b,action:'top_up',amount:3},admin),e=>e.status===400);
 });
-test('HTTP top-up preserves credentials and uses only the dedicated RPC',async()=>{
+test('HTTP reset uses authenticated command and refills to the existing allowance',async()=>{
  let server,origin;const calls=[];
  const mock=async(url,options)=>{
   const path=new URL(url).pathname,body=options.body?JSON.parse(options.body):null;
   calls.push({path,body,authorization:options.headers.Authorization});
   if(path==='/rest/v1/rpc/andy_v2_snapshot')return Response.json(options.headers.Authorization==='Bearer admin-test'?admin:snap);
-  if(path==='/rest/v1/rpc/andy_top_up')return Response.json({coupon_id:'movie-night',added_uses:3,max_uses:6,remaining_uses:5});
+  if(path==='/rest/v1/rpc/andy_v2_command')return Response.json({coupon_id:'movie-night',reset:true,max_uses:3,remaining_uses:3});
   throw Error('Unexpected upstream '+path);
  };
  await new Promise(resolve=>{server=createServer();server.listen(0,'127.0.0.1',resolve)});origin='http://127.0.0.1:'+server.address().port;
  server.on('request',createHandler({origin,fetchImpl:mock}));
  try{
   const post=(data,cookie)=>fetch(origin+'/command',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json',...(cookie?{Cookie:cookie}:{})},body:JSON.stringify(data)});
-  const data={key,action:'top_up',couponId:'movie-night',amount:3};
+  const data={key,action:'reset_coupon',couponId:'movie-night'};
   assert.equal((await post(data)).status,401);
   assert.equal((await post(data,'andy_v25_access=recipient-test')).status,403);
-  assert.equal((await post({...data,amount:-1},'andy_v25_access=admin-test')).status,400);
-  assert.equal(calls.filter(c=>c.path.endsWith('/andy_top_up')).length,0);
+  assert.equal((await post({...data,amount:3},'andy_v25_access=admin-test')).status,400);
+  assert.equal((await post({...data,action:'top_up',amount:3},'andy_v25_access=admin-test')).status,400);
+  assert.equal(calls.filter(c=>c.path.endsWith('/andy_v2_command')).length,0);
   for(let i=0;i<2;i++){
-    const r=await post(data,'andy_v25_access=admin-test');assert.equal(r.status,200);assert.equal((await r.json()).remaining_uses,5);
+   const r=await post(data,'andy_v25_access=admin-test');assert.equal(r.status,200);assert.equal((await r.json()).remaining_uses,3);
   }
-  const rpc=calls.filter(c=>c.path.endsWith('/andy_top_up'));
+  const rpc=calls.filter(c=>c.path.endsWith('/andy_v2_command'));
   assert.equal(rpc.length,2);assert.deepEqual(rpc[0],rpc[1]);
-  assert.equal(rpc[0].authorization,'Bearer admin-test');assert.deepEqual(rpc[0].body,{p_book:bookId,p_key:key,p_coupon:'movie-night',p_amount:3});
-  assert.ok(!calls.some(c=>c.path.endsWith('/andy_v2_command')));
+  assert.equal(rpc[0].authorization,'Bearer admin-test');assert.deepEqual(rpc[0].body,{p_book:bookId,p_key:key,p_action:'reset_coupon',p_payload:{coupon_id:'movie-night'}});
+  assert.ok(!calls.some(c=>c.path.endsWith('/andy_top_up')));
  }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve))}
 });
-test('clean interface hides technical setup and retains all push and top-up controls',()=>{
+test('clean interface retains push and reset controls, with no additive top-ups',()=>{
  const html=readFileSync(new URL('./app/index.html',import.meta.url),'utf8');
  assert.doesNotMatch(html,/supabase|github|vercel|sqlite|local test passwords|private cloud app/i);
- assert.ok(html.includes('Top up coupons'));assert.ok(html.includes('data-topup-amount="3"'));assert.ok(html.includes('Add uses'));assert.ok(html.includes('Send test notification'));assert.ok(html.includes('Enable notifications'));
+ assert.ok(html.includes('Reset coupons'));assert.ok(html.includes('After reset'));assert.ok(html.includes("send('reset_coupon'"));assert.ok(html.includes('Already full'));assert.ok(html.includes('Send test notification'));assert.ok(html.includes('Enable notifications'));
+ assert.doesNotMatch(html,/data-topup-amount|topUpAmount|Add uses|Coupon topped up/);
 });
 test('personal experience is sourced only from the authorized snapshot',()=>{
  const experience={story:{welcomeTitle:'Synthetic greeting',reasons:['Synthetic note']},slots:[{id:'photo-1',caption:'Synthetic memory'}]};

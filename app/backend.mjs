@@ -46,14 +46,15 @@ export function view(s,media=[],push=null,uploadLimit=15){
  const requests=(s.requests||[]).map(r=>({...r,title:titleOf(r),note:r.note||'',status:r.status||'imported',created_at:r.redeemed_at,planned_at:dateInToronto(r.planned_at)}));
  const reqs=new Map(requests.map(r=>[r.id,r]));
  const byId=new Map((Array.isArray(media)?media:[]).filter(m=>mediaIdOk(m.id)&&validMime(m.id,m.mime)).map(m=>[m.id,m]));
- return {version:'2.8',role:s.role,delivery:{emailConfigured:false,pushConfigured:!!push?.publicKey,subscribed:!!push?.subscribed,publicKey:push?.publicKey||null,jobs:push?.jobs||[],unavailable:!!push?.unavailable},uploadLimit,mediaEnabled:true,unlocked:!!s.secret_discovered,giftOpened:!!s.welcome_opened,story:s.experience?.story||story,photos:(Array.isArray(s.experience?.slots)?s.experience.slots:slots).map(x=>{const m=byId.get(x.id);return {...x,...(m||{}),caption:m?.caption||x.caption,available:!!m}}),music:byId.get('music')||null,
+ return {version:'2.9',role:s.role,delivery:{emailConfigured:false,pushConfigured:!!push?.publicKey,subscribed:!!push?.subscribed,publicKey:push?.publicKey||null,jobs:push?.jobs||[],unavailable:!!push?.unavailable},uploadLimit,mediaEnabled:true,unlocked:!!s.secret_discovered,giftOpened:!!s.welcome_opened,story:s.experience?.story||story,photos:(Array.isArray(s.experience?.slots)?s.experience.slots:slots).map(x=>{const m=byId.get(x.id);return {...x,...(m||{}),caption:m?.caption||x.caption,available:!!m}}),music:byId.get('music')||null,
  coupons:(s.coupons||[]).map(c=>({...c.definition,id:c.id,maxRedemptions:c.max_uses,remaining:Number(c.remaining_uses),hidden:!!c.hidden,archived:!!c.archived,requiresSecret:!!c.secret,requiresWish:!!c.requires_wish,sortOrder:c.sort_order||0,expiresOn:c.expires_at?addDays(dateInToronto(c.expires_at),-1):null,expired:!!c.expires_at&&Date.parse(c.expires_at)<=Date.now()})),requests,events:s.events||[],audit:s.audit||[],notifications:(s.notifications||[]).map(n=>({...n,message:`${reqs.get(n.request_id)?.title||'Coupon book'} — ${n.event_type==='redeemed'?'new redemption':n.event_type==='wish_submitted'?'new wish':n.event_type}`}))};
 }
 export function translateCommand(b,s){
  if(!b||typeof b.action!=='string'||!UUID.test(b.key||''))fail(400,'Invalid command');
  let action=b.action,payload={};
  switch(action){
-  case 'top_up':{if(s.role!=='admin')fail(403,'Administrator required');const id=stringField(b.couponId,100);if(!Number.isInteger(b.amount)||b.amount<1||b.amount>100)fail(400,'Choose a whole number of uses from 1 to 100');payload={coupon_id:id,amount:b.amount};break;}
+  case 'top_up':fail(400,'Please close and reopen the app to use Reset coupon.');break;
+  case 'reset_coupon':{if(s.role!=='admin')fail(403,'Administrator required');if('amount' in b)fail(400,'Reset does not change the number of hearts.');payload={coupon_id:stringField(b.couponId,100)};break;}
   case 'redeem':payload={coupon_id:stringField(b.couponId,100),note:stringField(b.note??'',2000,false)};break;
   case 'wish':payload={note:stringField(b.note,2000)};break;
   case 'status':if(!UUID.test(b.id||''))fail(400,'Invalid request');action=b.status==='cancelled'&&s.role==='recipient'?'cancel':'set_status';payload={request_id:b.id};if(action==='set_status'){if(!['acknowledged','planned','completed','cancelled'].includes(b.status))fail(400,'Invalid status');payload.status=b.status;if(b.planned!==undefined)payload.planned_at=b.planned?localInstant(b.planned,12):null;}break;
@@ -127,7 +128,6 @@ export function createHandler({origin,fetchImpl=fetch,url=projectUrl,key=publish
    if(req.method==='GET'&&path==='/state')return json(200,view(s,await listMedia(token),await pushStatus(req,res,token),hosted?3:15));
    if(req.method==='POST'&&path==='/command'){
      const cmd=translateCommand(await readBody(req),s);
-     if(cmd.p_action==='top_up')return json(200,await rpc('andy_top_up',{p_book:cmd.p_book,p_key:cmd.p_key,p_coupon:cmd.p_payload.coupon_id,p_amount:cmd.p_payload.amount},token));
      return json(200,await rpc('andy_v2_command',cmd,token));
    }
    if(req.method==='POST'&&path==='/password'){
